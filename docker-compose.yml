@@ -15,6 +15,7 @@ services:
       - .env
     volumes:
       - ./data:/app/data
+      - ./.env:/app/.env
     # Reach host/LAN ports directly (e.g. http://host.docker.internal:8087)
     extra_hosts:
       - "host.docker.internal:host-gateway"

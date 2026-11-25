@@ -5,6 +5,7 @@ Provides real-time log streaming, manual triggers, diagnostics, and history mana
 """
 import collections
 import datetime
+import hashlib
 import html
 import http.server
 import json
@@ -13,9 +14,112 @@ import os
 import sqlite3
 import threading
 import urllib.parse
-from typing import Any, Callable, Deque, Dict, List, Optional
+import urllib.request
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("NFLGrabber.Web")
+
+# Static logos configuration and in-memory cache
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+LOGOS_DIR = os.path.join(STATIC_DIR, "logos")
+_LOGO_CACHE: Dict[str, bytes] = {}
+_LOGO_ETAGS: Dict[str, str] = {}
+_LOGO_LOCK = threading.Lock()
+
+
+def _preload_logos():
+    """Preloads bundled team logos into memory for sub-millisecond responses."""
+    with _LOGO_LOCK:
+        candidate_dirs = [
+            LOGOS_DIR,
+            os.path.join(os.getcwd(), "src", "static", "logos"),
+            os.path.join(os.getcwd(), "data", "logos"),
+        ]
+        loaded_count = 0
+        for d in candidate_dirs:
+            if os.path.isdir(d):
+                try:
+                    for fname in os.listdir(d):
+                        if fname.lower().endswith(".png"):
+                            slug = fname.lower()
+                            if slug not in _LOGO_CACHE:
+                                fpath = os.path.join(d, fname)
+                                with open(fpath, "rb") as f:
+                                    data = f.read()
+                                _LOGO_CACHE[slug] = data
+                                _LOGO_ETAGS[slug] = f'"{hashlib.md5(data).hexdigest()}"'
+                                loaded_count += 1
+                except Exception as e:
+                    logger.warning("Error preloading logos from %s: %s", d, e)
+        if loaded_count > 0:
+            logger.debug("Preloaded %d team logos into memory cache.", loaded_count)
+
+
+# Preload logos on module initialization
+_preload_logos()
+
+
+def get_team_logo(filename: str) -> Optional[Tuple[bytes, str]]:
+    """
+    Returns (image_bytes, etag) for a team logo (e.g. 'kc.png' or 'nfl.png').
+    Checks in-memory cache, then disk, then downloads from ESPN CDN as fallback.
+    """
+    slug = os.path.basename(filename).lower()
+    if not slug.endswith(".png"):
+        slug += ".png"
+
+    with _LOGO_LOCK:
+        if slug in _LOGO_CACHE:
+            return _LOGO_CACHE[slug], _LOGO_ETAGS.get(slug, f'"{hashlib.md5(_LOGO_CACHE[slug]).hexdigest()}"')
+
+    # Check candidate disk locations
+    candidate_paths = [
+        os.path.join(LOGOS_DIR, slug),
+        os.path.join(os.getcwd(), "src", "static", "logos", slug),
+        os.path.join(os.getcwd(), "data", "logos", slug),
+    ]
+    for disk_path in candidate_paths:
+        if os.path.isfile(disk_path):
+            try:
+                with open(disk_path, "rb") as f:
+                    data = f.read()
+                etag = f'"{hashlib.md5(data).hexdigest()}"'
+                with _LOGO_LOCK:
+                    _LOGO_CACHE[slug] = data
+                    _LOGO_ETAGS[slug] = etag
+                return data, etag
+            except Exception as e:
+                logger.warning("Error reading logo file %s: %s", disk_path, e)
+
+    # Dynamic fallback: download from ESPN CDN and cache locally
+    base_name = slug[:-4]
+    if base_name == "nfl":
+        remote_url = "https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/nfl.png&w=200&h=200"
+    else:
+        remote_url = f"https://a.espncdn.com/combiner/i?img=/i/teamlogos/nfl/500/{base_name}.png&w=200&h=200"
+
+    try:
+        req = urllib.request.Request(remote_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = resp.read()
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            etag = f'"{hashlib.md5(data).hexdigest()}"'
+            with _LOGO_LOCK:
+                _LOGO_CACHE[slug] = data
+                _LOGO_ETAGS[slug] = etag
+            try:
+                os.makedirs(LOGOS_DIR, exist_ok=True)
+                with open(os.path.join(LOGOS_DIR, slug), "wb") as f:
+                    f.write(data)
+            except Exception:
+                pass
+            return data, etag
+    except Exception as e:
+        logger.debug("Remote fallback fetch failed for team logo %s: %s", slug, e)
+
+    return None
+
+
 
 # Thread-safe in-memory ring-buffer for logs
 log_buffer: Deque[Dict[str, Any]] = collections.deque(maxlen=3000)
@@ -195,15 +299,29 @@ def run_pier_diagnostic() -> Dict[str, Any]:
             password=cfg.pier_password,
             cookie_string=cfg.pier_cookie,
             proxy_url=cfg.proxy_url,
+            user_agent=getattr(cfg, "pier_user_agent", None),
         )
         html_doc = scraper.fetch_thread_html()
         soup = BeautifulSoup(html_doc, "lxml")
         week_title, _ = scraper.find_latest_week_section(soup)
+        is_authenticated = scraper.is_session_authenticated(html_doc)
+
+        if cfg.pier_cookie and not is_authenticated:
+            return {
+                "ok": False,
+                "error": "720pier session cookie (PIER_COOKIE) is EXPIRED or invalid. Forum displays as guest; attachments will be hidden.",
+                "detected_week": week_title,
+                "thread_url": cfg.pier_thread_url,
+                "has_cookie": True,
+                "is_authenticated": False,
+            }
+
         return {
             "ok": True,
             "detected_week": week_title,
             "thread_url": cfg.pier_thread_url,
             "has_cookie": bool(cfg.pier_cookie),
+            "is_authenticated": is_authenticated,
         }
     except Exception as e:
         return {"ok": False, "error": str(e), "thread_url": getattr(cfg, "pier_thread_url", "")}
@@ -342,6 +460,7 @@ def fetch_active_week_matches(force_refresh: bool = False) -> Dict[str, Any]:
             cookie_string=cfg.pier_cookie,
             quality_preference=cfg.quality_preference,
             proxy_url=cfg.proxy_url,
+            user_agent=getattr(cfg, "pier_user_agent", None),
         )
         html_doc = scraper.fetch_thread_html()
         soup = BeautifulSoup(html_doc, "lxml")
@@ -409,6 +528,7 @@ def download_single_match(url: str, title: str, rating: Optional[str] = None, we
             cookie_string=cfg.pier_cookie,
             quality_preference=cfg.quality_preference,
             proxy_url=cfg.proxy_url,
+            user_agent=getattr(cfg, "pier_user_agent", None),
         )
 
         qbit = QBittorrentClient(
@@ -2689,6 +2809,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               </div>
 
               <div class="form-field" style="grid-column: span 2;">
+                <label>Browser User-Agent (PIER_USER_AGENT)</label>
+                <div style="display: flex; gap: 8px;">
+                  <input type="text" id="cfg-PIER_USER_AGENT" placeholder="Auto-detected or paste from DevTools" style="flex: 1;">
+                  <button type="button" class="btn btn-secondary" style="white-space: nowrap; padding: 0 12px; font-size: 0.8rem;" onclick="document.getElementById('cfg-PIER_USER_AGENT').value = navigator.userAgent; showToast('User-Agent set from current browser!', 'info', 3000);">
+                    Use My Browser
+                  </button>
+                </div>
+                <small>Must match the browser where you copied your cookie so phpBB does not invalidate the session.</small>
+              </div>
+
+              <div class="form-field" style="grid-column: span 2;">
                 <label>Proxy URL (Optional)</label>
                 <input type="text" id="cfg-PROXY_URL" placeholder="socks5://127.0.0.1:1080 or http://proxy:8080">
               </div>
@@ -2944,20 +3075,41 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       'commanders': { code: 'WAS', espn: 'wsh', name: 'Washington Commanders', nickname: 'commanders', city: 'washington', color: '#5A1414', aliases: ['was', 'wsh', 'commanders', 'washington commanders'] }
     };
 
+    // Background pre-warm: preloads all 32 team logos into browser cache immediately
+    try {
+      setTimeout(() => {
+        const nflImg = new Image();
+        nflImg.src = '/static/logos/nfl.png';
+        Object.values(NFL_TEAMS).forEach(t => {
+          const img = new Image();
+          img.src = `/static/logos/${t.espn}.png`;
+        });
+      }, 250);
+    } catch (_) {}
+
     function resolveTeam(str) {
-      if (!str) return {
+      const defaultObj = {
         code: 'NFL',
         name: 'NFL Team',
         short: 'NFL',
         color: '#1e293b',
-        logo: 'https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/nfl.png'
+        logo: '/static/logos/nfl.png',
+        fallbackLogo: 'https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/nfl.png&w=200&h=200'
       };
+      if (!str) return defaultObj;
       const s = str.toLowerCase().trim();
+
+      const makeTeamObj = (t) => ({
+        ...t,
+        short: t.nickname.charAt(0).toUpperCase() + t.nickname.slice(1),
+        logo: `/static/logos/${t.espn}.png`,
+        fallbackLogo: `https://a.espncdn.com/combiner/i?img=/i/teamlogos/nfl/500/${t.espn}.png&w=200&h=200`
+      });
 
       // 1. Exact match on full name or nickname
       for (const [key, t] of Object.entries(NFL_TEAMS)) {
         if (s === t.name.toLowerCase() || s === t.nickname.toLowerCase()) {
-          return { ...t, short: t.nickname.charAt(0).toUpperCase() + t.nickname.slice(1), logo: `https://a.espncdn.com/i/teamlogos/nfl/500/${t.espn}.png` };
+          return makeTeamObj(t);
         }
       }
 
@@ -2965,14 +3117,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       for (const [key, t] of Object.entries(NFL_TEAMS)) {
         const nickRegex = new RegExp(`(^|[^a-z0-9])${t.nickname}([^a-z0-9]|$)`, 'i');
         if (nickRegex.test(s) || s.includes(t.name.toLowerCase())) {
-          return { ...t, short: t.nickname.charAt(0).toUpperCase() + t.nickname.slice(1), logo: `https://a.espncdn.com/i/teamlogos/nfl/500/${t.espn}.png` };
+          return makeTeamObj(t);
         }
       }
 
       // 3. Standalone city match (e.g. "Kansas City" or "Green Bay")
       for (const [key, t] of Object.entries(NFL_TEAMS)) {
         if (t.city && t.city.length > 2 && s.includes(t.city.toLowerCase())) {
-          return { ...t, short: t.nickname.charAt(0).toUpperCase() + t.nickname.slice(1), logo: `https://a.espncdn.com/i/teamlogos/nfl/500/${t.espn}.png` };
+          return makeTeamObj(t);
         }
       }
 
@@ -2981,7 +3133,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         for (const alias of t.aliases) {
           const aliasRegex = new RegExp(`(^|[^a-z0-9])${alias}([^a-z0-9]|$)`, 'i');
           if (aliasRegex.test(s)) {
-            return { ...t, short: t.nickname.charAt(0).toUpperCase() + t.nickname.slice(1), logo: `https://a.espncdn.com/i/teamlogos/nfl/500/${t.espn}.png` };
+            return makeTeamObj(t);
           }
         }
       }
@@ -2994,7 +3146,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         name: str.trim(),
         short: short,
         color: '#1e293b',
-        logo: 'https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/nfl.png'
+        logo: '/static/logos/nfl.png',
+        fallbackLogo: 'https://a.espncdn.com/combiner/i?img=/i/teamlogos/leagues/500/nfl.png&w=200&h=200'
       };
     }
 
@@ -3391,7 +3544,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="matchup-box">
             <div class="team-item">
               <div class="team-badge" title="${escapeHtml(awayTeam.name)}">
-                <img class="team-logo-img" src="${awayTeam.logo}" alt="${escapeHtml(awayTeam.name)}" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
+                <img class="team-logo-img" src="${awayTeam.logo}" alt="${escapeHtml(awayTeam.name)}" decoding="async" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${awayTeam.fallbackLogo}';}else{this.style.display='none';this.nextElementSibling.style.display='flex';}" />
                 <span class="team-fallback-initials" style="display:none; background-color: ${awayTeam.color};">${awayTeam.code}</span>
               </div>
               <span class="team-name" title="${escapeHtml(awayTeam.name)}">
@@ -3406,7 +3559,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <span class="team-name-short">${escapeHtml(homeTeam.short || homeTeam.name)}</span>
               </span>
               <div class="team-badge" title="${escapeHtml(homeTeam.name)}">
-                <img class="team-logo-img" src="${homeTeam.logo}" alt="${escapeHtml(homeTeam.name)}" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
+                <img class="team-logo-img" src="${homeTeam.logo}" alt="${escapeHtml(homeTeam.name)}" decoding="async" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${homeTeam.fallbackLogo}';}else{this.style.display='none';this.nextElementSibling.style.display='flex';}" />
                 <span class="team-fallback-initials" style="display:none; background-color: ${homeTeam.color};">${homeTeam.code}</span>
               </div>
             </div>
@@ -3584,7 +3737,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="matchup-box">
             <div class="team-item">
               <div class="team-badge" title="${escapeHtml(awayTeam.name)}">
-                <img class="team-logo-img" src="${awayTeam.logo}" alt="${escapeHtml(awayTeam.name)}" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
+                <img class="team-logo-img" src="${awayTeam.logo}" alt="${escapeHtml(awayTeam.name)}" decoding="async" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${awayTeam.fallbackLogo}';}else{this.style.display='none';this.nextElementSibling.style.display='flex';}" />
                 <span class="team-fallback-initials" style="display:none; background-color: ${awayTeam.color};">${awayTeam.code}</span>
               </div>
               <span class="team-name" title="${escapeHtml(awayTeam.name)}">
@@ -3599,7 +3752,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <span class="team-name-short">${escapeHtml(homeTeam.short || homeTeam.name)}</span>
               </span>
               <div class="team-badge" title="${escapeHtml(homeTeam.name)}">
-                <img class="team-logo-img" src="${homeTeam.logo}" alt="${escapeHtml(homeTeam.name)}" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
+                <img class="team-logo-img" src="${homeTeam.logo}" alt="${escapeHtml(homeTeam.name)}" decoding="async" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${homeTeam.fallbackLogo}';}else{this.style.display='none';this.nextElementSibling.style.display='flex';}" />
                 <span class="team-fallback-initials" style="display:none; background-color: ${homeTeam.color};">${homeTeam.code}</span>
               </div>
             </div>
@@ -3750,6 +3903,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById('cfg-PIER_USERNAME').value = s.pier_username || '';
         document.getElementById('cfg-PIER_PASSWORD').value = s.has_pier_password ? '********' : '';
         document.getElementById('cfg-PIER_COOKIE').value = s.has_pier_cookie ? '********' : '';
+        document.getElementById('cfg-PIER_USER_AGENT').value = s.pier_user_agent || '';
         document.getElementById('cfg-PROXY_URL').value = s.proxy_url || '';
 
         document.getElementById('cfg-QBIT_HOST').value = s.qbit_host || '';
@@ -3801,6 +3955,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         PIER_USERNAME: document.getElementById('cfg-PIER_USERNAME').value,
         PIER_PASSWORD: document.getElementById('cfg-PIER_PASSWORD').value,
         PIER_COOKIE: document.getElementById('cfg-PIER_COOKIE').value,
+        PIER_USER_AGENT: document.getElementById('cfg-PIER_USER_AGENT').value.trim() || navigator.userAgent,
         PROXY_URL: document.getElementById('cfg-PROXY_URL').value,
 
         QBIT_HOST: document.getElementById('cfg-QBIT_HOST').value,
@@ -3952,15 +4107,63 @@ class LogRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_is_head", False):
+            self.wfile.write(body)
 
-    def do_GET(self):
-        if not self.check_auth():
+    def _serve_logo(self, path: str):
+        filename = os.path.basename(path)
+        logo_res = get_team_logo(filename)
+        if not logo_res:
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            if not getattr(self, "_is_head", False):
+                self.wfile.write(b"404 Not Found")
             return
 
+        data, etag = logo_res
+        if_none_match = self.headers.get("If-None-Match")
+        if if_none_match and if_none_match.strip() == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.send_header("ETag", etag)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        if not getattr(self, "_is_head", False):
+            self.wfile.write(data)
+
+    def do_HEAD(self):
+        self._is_head = True
+        try:
+            self.do_GET()
+        finally:
+            self._is_head = False
+
+    def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         params = urllib.parse.parse_qs(parsed.query)
+
+        # Fast public team logos with immutable client-side caching
+        if path.startswith("/static/logos/") or path.startswith("/logos/"):
+            self._serve_logo(path)
+            return
+        elif path == "/favicon.ico":
+            self._serve_logo("/static/logos/nfl.png")
+            return
+
+        if not self.check_auth():
+            return
 
         if path in ("/", "/index.html"):
             body = HTML_TEMPLATE.encode("utf-8")
@@ -3968,7 +4171,8 @@ class LogRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not getattr(self, "_is_head", False):
+                self.wfile.write(body)
 
         elif path == "/api/status":
             with _log_lock:
@@ -4176,6 +4380,7 @@ def start_web_server(
     Registers service coordinator callbacks for manual triggers, diagnostics, and data operations.
     """
     update_service_status(db_path=db_path)
+    _preload_logos()
     _service_context["config"] = config
     _service_context["state"] = state
     _service_context["notifier"] = notifier

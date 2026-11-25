@@ -82,6 +82,7 @@ class Config:
     web_enabled: bool
     web_username: Optional[str] = None
     web_password: Optional[str] = None
+    pier_user_agent: Optional[str] = None
 
     @classmethod
     def load(cls, env_path: Optional[str] = None) -> "Config":
@@ -105,6 +106,7 @@ class Config:
             pier_username=os.getenv("PIER_USERNAME", "").strip() or None,
             pier_password=os.getenv("PIER_PASSWORD", "").strip() or None,
             pier_cookie=os.getenv("PIER_COOKIE", "").strip() or None,
+            pier_user_agent=os.getenv("PIER_USER_AGENT", "").strip() or None,
             quality_preference=os.getenv("QUALITY_PREFERENCE", "").strip() or None,
             favorite_teams=[
                 t.strip()
@@ -217,6 +219,7 @@ def get_masked_settings(config: Config) -> dict[str, Any]:
         "has_pier_password": bool(config.pier_password),
         "pier_cookie": "********" if config.pier_cookie else "",
         "has_pier_cookie": bool(config.pier_cookie),
+        "pier_user_agent": config.pier_user_agent or "",
         "quality_preference": config.quality_preference or "",
         "favorite_teams": ", ".join(config.favorite_teams),
         "proxy_url": config.proxy_url or "",

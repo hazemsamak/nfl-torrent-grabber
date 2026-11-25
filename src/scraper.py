@@ -41,6 +41,7 @@ class PierScraper:
         cookie_string: Optional[str] = None,
         quality_preference: Optional[str] = None,
         proxy_url: Optional[str] = None,
+        user_agent: Optional[str] = None,
     ):
         self.thread_url = thread_url
         self.username = username
@@ -48,12 +49,20 @@ class PierScraper:
         self.cookie_string = cookie_string
         self.quality_preference = quality_preference.lower() if quality_preference else None
         self.proxy_url = proxy_url
+        self.user_agent = user_agent
 
         self.session = requests.Session()
         if self.proxy_url:
             logger.info("Configuring proxy: %s", self.proxy_url)
             self.session.proxies = {"http": self.proxy_url, "https": self.proxy_url}
-        self.session.headers.update(DEFAULT_HEADERS)
+        headers = dict(DEFAULT_HEADERS)
+        if self.user_agent:
+            headers["User-Agent"] = self.user_agent
+            if "Chrome" not in self.user_agent:
+                headers.pop("sec-ch-ua", None)
+                headers.pop("sec-ch-ua-mobile", None)
+                headers.pop("sec-ch-ua-platform", None)
+        self.session.headers.update(headers)
         self._setup_auth()
 
     def _setup_auth(self) -> None:
@@ -111,11 +120,38 @@ class PierScraper:
             logger.error("Failed to login to 720pier: %s", e)
             return False
 
+    def is_session_authenticated(self, html_text: Optional[str] = None) -> bool:
+        """
+        Determines whether the session is currently authenticated on 720pier.ru.
+        In phpBB, logged-in users see 'mode=logout' / 'Выход', whereas guests see 'mode=login' / 'Вход'.
+        """
+        if html_text:
+            if "mode=logout" in html_text or "Выход [" in html_text or "ucp.php?mode=logout" in html_text:
+                return True
+            if "mode=login" in html_text or "Вход" in html_text or "ucp.php?mode=login" in html_text:
+                return False
+            return False
+
+        try:
+            resp = self.session.get(f"{BASE_URL}/index.php", timeout=10)
+            return ("mode=logout" in resp.text) or ("Выход [" in resp.text)
+        except Exception as e:
+            logger.debug("Failed checking session authentication: %s", e)
+            return False
+
     def fetch_thread_html(self, url: Optional[str] = None) -> str:
         target_url = url or self.thread_url
         logger.info("Fetching thread HTML from %s...", target_url)
         resp = self.session.get(target_url, timeout=20)
         resp.raise_for_status()
+
+        if self.cookie_string and not self.is_session_authenticated(resp.text):
+            logger.warning(
+                "720pier.ru session cookie (PIER_COOKIE) appears to be EXPIRED or invalid "
+                "(guest session detected). Torrent attachments are hidden from unauthenticated users! "
+                "Please update PIER_COOKIE in .env."
+            )
+
         return resp.text
 
     def find_latest_week_section(self, soup: BeautifulSoup) -> Tuple[str, BeautifulSoup]:
@@ -287,15 +323,13 @@ class PierScraper:
                 if torrent_info:
                     torrent_info["rating"] = rating
                 else:
-                    # If attachment link could not be parsed, register game entry with topic url
-                    logger.info("Using topic URL as fallback torrent candidate for: %s", link_text)
-                    torrent_info = {
-                        "title": link_text or "NFL Game Release",
-                        "rating": rating,
-                        "torrent_url": full_url,
-                        "topic_url": full_url,
-                        "source": "game_topic",
-                    }
+                    logger.warning(
+                        "No downloadable torrent attachment found in game topic '%s' (%s). "
+                        "Skipping from download queue (session may be expired or attachment pending).",
+                        link_text,
+                        full_url,
+                    )
+                    continue
 
             if torrent_info:
                 torrent_info["matchup"] = link_text
@@ -428,7 +462,14 @@ class PierScraper:
                     torrent_links.append((full_download_url, text, fn))
 
             if not torrent_links:
-                logger.warning("No torrent attachment found in game topic: %s", topic_url)
+                if self.cookie_string and not self.is_session_authenticated(resp.text):
+                    logger.warning(
+                        "No torrent attachment found in game topic %s because the 720pier session "
+                        "has expired (authenticated as guest). Torrent attachments are hidden from guests.",
+                        topic_url,
+                    )
+                else:
+                    logger.warning("No torrent attachment found in game topic: %s", topic_url)
                 return None
 
             # Apply quality preference if specified
@@ -457,6 +498,12 @@ class PierScraper:
         self, torrent_url: str, default_filename: str = "match.torrent", referer: Optional[str] = None
     ) -> Tuple[bytes, str]:
         """Downloads the .torrent binary payload using the authenticated session."""
+        if "viewtopic.php" in torrent_url:
+            raise ValueError(
+                f"Cannot download .torrent from forum topic page URL: {torrent_url}. "
+                "A direct torrent attachment link (download/file.php) was not found."
+            )
+
         logger.info("Downloading .torrent file from: %s", torrent_url)
         headers = {}
         if referer:
@@ -465,6 +512,18 @@ class PierScraper:
             headers["Referer"] = self.thread_url
         resp = self.session.get(torrent_url, headers=headers, timeout=20)
         resp.raise_for_status()
+
+        # Validate that the downloaded payload is a valid bencoded torrent file
+        if not resp.content or not resp.content.startswith(b"d") or resp.content.strip().startswith(b"<"):
+            if b"<html" in resp.content.lower() or b"<!doctype" in resp.content.lower():
+                raise ValueError(
+                    f"720pier returned an HTML webpage instead of a .torrent file. "
+                    "Your session cookie (PIER_COOKIE) may have expired."
+                )
+            raise ValueError(
+                f"Downloaded content from {torrent_url} is not a valid bencoded .torrent file "
+                f"(size: {len(resp.content)} bytes)."
+            )
 
         # Determine filename from Content-Disposition header if available
         cd = resp.headers.get("Content-Disposition", "")

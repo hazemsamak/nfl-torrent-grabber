@@ -216,6 +216,7 @@ def execute_grabber_cycle(
             cookie_string=config.pier_cookie,
             quality_preference=config.quality_preference,
             proxy_url=config.proxy_url,
+            user_agent=getattr(config, "pier_user_agent", None),
         )
 
         qbit = QBittorrentClient(
@@ -355,6 +356,15 @@ def execute_grabber_cycle(
             if custom_name:
                 logger.info("  -> Target formatted file name: %s", custom_name)
 
+            if "viewtopic.php" in torrent_url:
+                logger.warning(
+                    "Candidate #%d '%s' has a forum topic page URL instead of a direct torrent download link (%s). Skipping download.",
+                    idx,
+                    title,
+                    torrent_url,
+                )
+                continue
+
             if dry_run:
                 logger.info("[DRY RUN] Would download and add to qBittorrent: %s (as '%s')", title, custom_name or title)
                 newly_added.append(t)
@@ -368,12 +378,12 @@ def execute_grabber_cycle(
             except Exception as e:
                 err_str = str(e)
                 logger.error("Error downloading torrent for '%s': %s", title, e)
-                is_auth = any(term in err_str for term in ["401", "403", "Forbidden", "Unauthorized"])
+                is_auth = any(term in err_str.lower() for term in ["401", "403", "forbidden", "unauthorized", "expired", "html", "cookie"])
                 if is_auth:
                     notifier.notify_error(
-                        title="720pier Download Authentication Failure",
-                        details=f"Access denied while downloading torrent for '{title}': {e}",
-                        suggestion="Your 720pier session cookie may have expired. Refresh PIER_COOKIE in .env.",
+                        title="720pier Session / Cookie Expired",
+                        details=f"Cannot download torrent for '{title}': {e}",
+                        suggestion="Your 720pier session cookie has expired. Please log into 720pier.ru in your browser and refresh PIER_COOKIE in .env.",
                         context={"Match": title, "URL": torrent_url},
                     )
                 else:
@@ -527,10 +537,11 @@ def main():
             )
             log_next_run()
             return 0
-        from src.web import run_cycle_synchronized
-        is_top_day = is_scheduled_day(config.top_matches_days)
+        from src.web import _service_context, run_cycle_synchronized
+        current_cfg = _service_context.get("config", config)
+        is_top_day = is_scheduled_day(current_cfg.top_matches_days)
         fav_only = not is_top_day
-        top_limit_raw = getattr(config, "top_matches_limit", 1)
+        top_limit_raw = getattr(current_cfg, "top_matches_limit", 1)
         try:
             top_limit_val = max(1, int(top_limit_raw))
         except (ValueError, TypeError):
@@ -544,8 +555,10 @@ def main():
 
     def reconfigure_schedules():
         schedule.clear()
-        sched_times = getattr(config, "schedule_times", None)
-        int_hours = max(0.1, config.check_interval_hours)
+        from src.web import _service_context
+        current_cfg = _service_context.get("config", config)
+        sched_times = getattr(current_cfg, "schedule_times", None)
+        int_hours = max(0.1, current_cfg.check_interval_hours)
         if sched_times:
             for t_str in sched_times:
                 schedule.every().day.at(t_str).do(run_scheduled_cycle)
@@ -555,6 +568,7 @@ def main():
 
     # Start embedded lightweight web log viewer & control server
     if getattr(config, "web_enabled", True):
+        from src.web import _service_context
         start_web_server(
             port=config.web_port,
             db_path=config.db_path,
@@ -562,7 +576,7 @@ def main():
             state=state,
             notifier=notifier,
             cycle_runner=lambda dry_run=False, favorite_only=None: execute_grabber_cycle(
-                config, state, notifier, dry_run=dry_run, favorite_only=favorite_only
+                _service_context.get("config", config), state, notifier, dry_run=dry_run, favorite_only=favorite_only
             ),
             schedule_logger=log_next_run,
             schedule_reloader=reconfigure_schedules,

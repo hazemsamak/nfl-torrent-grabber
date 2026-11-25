@@ -1274,6 +1274,150 @@ FAVORITE_TEAMS=Chiefs
             mock_state.record_processed_torrent.assert_called_once()
             mock_notifier.notify_torrents_added.assert_called_once()
 
+    def test_web_static_logos_endpoint(self):
+        from src.web import LogRequestHandler, get_team_logo, _LOGO_CACHE
+        import io
+
+        # 1. Verify all 33 logos are loaded in cache
+        self.assertGreaterEqual(len(_LOGO_CACHE), 33)
+        self.assertIn("kc.png", _LOGO_CACHE)
+        self.assertIn("nfl.png", _LOGO_CACHE)
+
+        # 2. Test get_team_logo helper
+        kc_data, kc_etag = get_team_logo("kc.png")
+        self.assertIsNotNone(kc_data)
+        self.assertTrue(kc_data.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(kc_etag.startswith('"') and kc_etag.endswith('"'))
+
+        handler = LogRequestHandler.__new__(LogRequestHandler)
+        handler.request_version = "HTTP/1.1"
+        handler.command = "GET"
+        handler.rfile = io.BytesIO()
+
+        # 3. Test GET /static/logos/kc.png -> 200 OK with caching headers
+        handler.wfile = io.BytesIO()
+        handler.headers = {}
+        handler.path = "/static/logos/kc.png"
+        handler.requestline = "GET /static/logos/kc.png HTTP/1.1"
+        handler.do_GET()
+
+        res_val = handler.wfile.getvalue()
+        self.assertIn(b"200 OK", res_val)
+        self.assertIn(b"Content-Type: image/png", res_val)
+        self.assertIn(b"Cache-Control: public, max-age=31536000, immutable", res_val)
+        self.assertIn(f"ETag: {kc_etag}".encode(), res_val)
+
+        # 4. Test conditional GET with matching ETag -> 304 Not Modified
+        handler.wfile = io.BytesIO()
+        handler.headers = {"If-None-Match": kc_etag}
+        handler.do_GET()
+        res_304 = handler.wfile.getvalue()
+        self.assertIn(b"304 Not Modified", res_304)
+
+        # 5. Test alias route /logos/nfl.png
+        handler.wfile = io.BytesIO()
+        handler.headers = {}
+        handler.path = "/logos/nfl.png"
+        handler.requestline = "GET /logos/nfl.png HTTP/1.1"
+        handler.do_GET()
+        res_alias = handler.wfile.getvalue()
+        self.assertIn(b"200 OK", res_alias)
+        self.assertIn(b"Content-Type: image/png", res_alias)
+
+        # 6. Test /favicon.ico serves NFL shield
+        handler.wfile = io.BytesIO()
+        handler.headers = {}
+        handler.path = "/favicon.ico"
+        handler.requestline = "GET /favicon.ico HTTP/1.1"
+        handler.do_GET()
+        res_fav = handler.wfile.getvalue()
+        self.assertIn(b"200 OK", res_fav)
+
+        # 7. Non-existent file returns 404
+        handler.wfile = io.BytesIO()
+        handler.headers = {}
+        handler.path = "/static/logos/not_a_team_logo_xyz.txt"
+        handler.requestline = "GET /static/logos/not_a_team_logo_xyz.txt HTTP/1.1"
+        handler.do_GET()
+        res_404 = handler.wfile.getvalue()
+        self.assertIn(b"404 Not Found", res_404)
+
+    def test_download_torrent_validates_bencoded_payload(self):
+        from src.scraper import PierScraper
+        scraper = PierScraper()
+
+        # 1. Topic URL rejection
+        with self.assertRaises(ValueError) as ctx:
+            scraper.download_torrent("https://720pier.ru/viewtopic.php?t=12345")
+        self.assertIn("forum topic page URL", str(ctx.exception))
+
+        # 2. HTML payload rejection
+        with patch.object(scraper.session, "get") as mock_get:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.content = b"<!DOCTYPE html><html><body>Login required</body></html>"
+            mock_resp.headers = {"Content-Disposition": 'attachment; filename="test.torrent"'}
+            mock_get.return_value = mock_resp
+
+            with self.assertRaises(ValueError) as ctx:
+                scraper.download_torrent("https://720pier.ru/download/file.php?id=999")
+            self.assertIn("HTML webpage", str(ctx.exception))
+            self.assertIn("PIER_COOKIE", str(ctx.exception))
+
+        # 3. Valid bencoded payload passes
+        with patch.object(scraper.session, "get") as mock_get:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.content = b"d8:announce27:http://tracker.example.com4:infod4:name4:testee"
+            mock_resp.headers = {"Content-Disposition": 'attachment; filename="valid.torrent"'}
+            mock_get.return_value = mock_resp
+
+            payload, fn = scraper.download_torrent("https://720pier.ru/download/file.php?id=999")
+            self.assertTrue(payload.startswith(b"d"))
+            self.assertEqual(fn, "valid.torrent")
+
+    def test_extract_top_torrent_links_skips_topics_without_attachment(self):
+        from src.scraper import PierScraper
+        from bs4 import BeautifulSoup
+
+        sample_week_html = """
+        <div class="spoiler">
+            <strong>Week 10</strong>
+            <div class="content">
+                16 pts - <a href="viewtopic.php?t=77850">Kansas City Chiefs at Atlanta Falcons</a><br/>
+                90 pts - <a href="download/file.php?id=9002">Buffalo Bills vs Jets</a><br/>
+            </div>
+        </div>
+        """
+        scraper = PierScraper(thread_url="https://720pier.ru/viewtopic.php?t=76272")
+
+        # Mock the request to viewtopic.php?t=77850 to return HTML without any torrent attachment (e.g. guest view)
+        with patch.object(scraper.session, "get") as mock_get:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.text = "<html><body><h2>Topic Title</h2><p>Please register or login to view attachments.</p></body></html>"
+            mock_get.return_value = mock_resp
+
+            soup = BeautifulSoup(sample_week_html, "lxml")
+            links = scraper.extract_top_torrent_links(soup, limit=1, favorite_teams=["Chiefs", "KC"])
+
+            # Chiefs topic had no attachment, so it must NOT be returned as a candidate with viewtopic.php URL
+            for item in links:
+                self.assertNotIn("viewtopic.php", item["torrent_url"])
+                self.assertIn("download/file.php", item["torrent_url"])
+
+    def test_scraper_session_auth_check(self):
+        from src.scraper import PierScraper
+        scraper = PierScraper()
+
+        # Logged-in page markers
+        self.assertTrue(scraper.is_session_authenticated("<html><body><a href='./ucp.php?mode=logout'>Logout</a></body></html>"))
+        self.assertTrue(scraper.is_session_authenticated("<html><body>Выход [ username ]</body></html>"))
+
+        # Guest / unauthenticated markers
+        self.assertFalse(scraper.is_session_authenticated("<html><body><a href='./ucp.php?mode=login'>Login</a></body></html>"))
+        self.assertFalse(scraper.is_session_authenticated("<html><body>Вход на форум</body></html>"))
+
 
 if __name__ == "__main__":
     unittest.main()
